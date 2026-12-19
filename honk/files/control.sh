@@ -25,6 +25,8 @@ load_settings() {
 	config_get_bool initialized main initialized 0
 	config_get config_file main config_file /etc/honk/config.dae
 	config_get listen_port main listen_port 9527
+	# 启动时的绑定地址覆盖；config.dae 仍由面板托管时会在启动前同步进去。
+	config_get listen_host main listen_host ''
 	config_get_bool clash_api_enabled main clash_api_enabled 0
 	config_get clash_api_port main clash_api_port 9090
 	config_get clash_api_secret main clash_api_secret ''
@@ -204,7 +206,7 @@ check_geo() {
 		fi
 		_geo_size=$(wc -c < "$_geo_path" 2>/dev/null || echo 0)
 		case "$_geo_size" in ''|*[!0-9]*) _geo_size=0 ;; esac
-		if [ "$_geo_size" -lt 4194304 ]; then
+		if [ "$_geo_size" -lt 65536 ]; then
 			geo_error="geo_asset_truncated:$_geo"
 			return 1
 		fi
@@ -451,9 +453,89 @@ close_open_clash_api() {
 	return 0
 }
 
+# UCI 里的 listen_host 是启动时的绑定地址覆盖。config.dae 仍由面板托管（settings_owner=file）
+# 时，启动前把不一致的 listen 行改掉，否则改了 UCI 重启也不生效。只改那一行，其余原样保留。
+sync_listen_host() {
+	[ -n "$listen_host" ] || return 0
+	[ "$settings_owner" = file ] || return 0
+	[ -f /etc/honk/config.dae ] && [ ! -L /etc/honk/config.dae ] || return 0
+	case "$listen_host" in
+		*[!0-9A-Za-z.:_-]*) logger -t honk "listen_host contains invalid characters, ignored"; return 0 ;;
+	esac
+	_slh_cur=$(sed -n "s/^[[:space:]]*listen:[[:space:]]*'\(.*\):\([0-9][0-9]*\)'[[:space:]]*$/\1 \2/p" /etc/honk/config.dae 2>/dev/null | head -n 1)
+	[ -n "$_slh_cur" ] || return 0
+	_slh_port=${_slh_cur##* }
+	[ "${_slh_cur% *}" != "$listen_host" ] || return 0
+	_slh_dir=$(mktemp -d /etc/honk/.listen-host.XXXXXX) || return 0
+	_slh_cand=$_slh_dir/config.dae
+	if ! awk -v host="$listen_host" -v port="$_slh_port" '
+		/^[[:space:]]*native_api[[:space:]]*\{/ { nat = 1 }
+		nat && /^[[:space:]]*listen[[:space:]]*:/ {
+			match($0, /^[[:space:]]*/)
+			printf "%slisten: '\''%s:%s'\''\n", substr($0, 1, RLENGTH), host, port
+			n++
+			next
+		}
+		nat && /^[[:space:]]*\}/ { nat = 0 }
+		{ print }
+		END { exit (n == 1 ? 0 : 1) }
+	' /etc/honk/config.dae > "$_slh_cand" 2>/dev/null || \
+		! "$HONK_CORE" config validate --config "$_slh_cand" >/dev/null 2>&1; then
+		logger -t honk "listen_host rewrite skipped: layout mismatch or failed validation"
+		rm -rf "$_slh_dir"
+		return 0
+	fi
+	chmod 0600 "$_slh_cand" 2>/dev/null || :
+	if mv -f "$_slh_cand" /etc/honk/config.dae; then
+		logger -t honk "listen address applied from uci listen_host: $listen_host:$_slh_port"
+	else
+		logger -t honk "listen_host rewrite failed: config.dae not replaced"
+	fi
+	rm -rf "$_slh_dir"
+	return 0
+}
+
+# Auto-adapt factory runtime fields (LAN interface, listen IP, nfqueue, local-direct)
+# on first start while preserving any user-added subscription/node/group/routing blocks.
+ensure_runtime_ready() {
+	[ "$initialized" != 1 ] || return 0
+	[ -f /etc/honk/config.dae ] && [ ! -L /etc/honk/config.dae ] || return 0
+	if [ "$settings_owner" = file ] && check_network >/dev/null 2>&1 && network_settings >/dev/null 2>&1; then
+		_er_nfq=false
+		if module_available nft_queue && module_available nfnetlink_queue; then
+			_er_nfq=true
+		fi
+		_er_dir=$(mktemp -d /tmp/honk-autostart.XXXXXX) || return 1
+		_er_cand=$_er_dir/config.dae
+		_er_sec=$_er_dir/secrets.dae
+		if render_initial_config "$lan_device" "$lan_ip" "$_er_nfq" /etc/honk/config.dae > "$_er_cand" 2>/dev/null; then
+			_er_wan=$(network_wan_device)
+			sync_local_direct "$_er_cand" "$lan_device" "$_er_wan" >/dev/null 2>&1 || :
+			if [ ! -f /etc/honk/secrets.dae ] || [ -n "$clash_api_secret" ]; then
+				if honk_secrets_render "$clash_api_secret" > "$_er_sec" 2>/dev/null; then
+					chmod 0600 "$_er_sec" 2>/dev/null || :
+					mv -f "$_er_sec" /etc/honk/secrets.dae 2>/dev/null || :
+				fi
+			fi
+			if "$HONK_CORE" config validate --config "$_er_cand" >/dev/null 2>&1; then
+				chmod 0600 "$_er_cand" 2>/dev/null || :
+				mv -f "$_er_cand" /etc/honk/config.dae || { rm -rf "$_er_dir"; fail "首次启动自动适配配置写入失败"; return 1; }
+			fi
+		fi
+		rm -rf "$_er_dir"
+	fi
+	uci -q set honk.main.initialized='1' || :
+	uci -q set honk.main.boot_enabled='1' || :
+	uci -q commit honk || :
+	initialized=1
+	/etc/init.d/honk enable >/dev/null 2>&1 || :
+	return 0
+}
+
 preflight() {
 	load_settings
-	[ "$enabled" = 1 ] && [ "$initialized" = 1 ] || { fail "请先在 LuCI 里启用并完成初始化"; return 1; }
+	[ "$enabled" = 1 ] || { fail "请先在 LuCI 里启用服务"; return 1; }
+	ensure_runtime_ready || return 1
 	migrate_listener_secret
 	close_open_clash_api
 	# Bad geo data breaks splits without failing startup, so warn once per start.
@@ -463,6 +545,7 @@ preflight() {
 
 prepare_runtime() {
 	preflight || return 1
+	sync_listen_host
 	for module in sch_ingress cls_bpf veth; do
 		module_loaded "$module" || modprobe "$module" || { fail "无法加载内核模块 $module，请确认对应 kmod 包已安装"; return 1; }
 	done
@@ -745,7 +828,6 @@ settings() {
 	old_clash_enabled=$clash_api_enabled
 	old_clash_port=$clash_api_port
 	old_clash_secret=$clash_api_secret
-	[ "$initialized" = 1 ] || { [ "$new_enabled" = 0 ] || { echo '{"ok":false,"message":"initialize_before_enabling_service"}'; return 1; }; }
 	if [ "$runtime_checks" = 1 ]; then
 		lan_network=$new_network
 		listen_port=$new_port
@@ -1158,7 +1240,7 @@ initialize_preflight() {
 	check_network || { echo '{"ok":false,"message":"lan_network_unavailable"}'; return 1; }
 	network_settings || { echo '{"ok":false,"message":"lan_ipv4_unavailable"}'; return 1; }
 	[ -f /etc/honk/config.dae ] && [ ! -L /etc/honk/config.dae ] || { echo '{"ok":false,"message":"main_config_unavailable"}'; return 1; }
-	default_config_matches /etc/honk/config.dae || { echo '{"ok":false,"message":"custom_config_requires_configuration_page"}'; return 1; }
+	[ "$(config_owner /etc/honk/config.dae)" = file ] || { echo '{"ok":false,"message":"custom_config_requires_configuration_page"}'; return 1; }
 	check_config || { echo '{"ok":false,"message":"invalid_package_config"}'; return 1; }
 	return 0
 }
@@ -1259,7 +1341,7 @@ initialize() {
 	[ -f "$main_config_path" ] && [ ! -L "$main_config_path" ] || { echo '{"ok":false,"message":"main_config_changed_concurrently"}'; return 1; }
 	main_hash=$(sha256sum "$main_config_path" | awk '{print $1}')
 	[ "$main_hash" = "$original_main_hash" ] || { echo '{"ok":false,"message":"main_config_changed_concurrently"}'; return 1; }
-	default_config_matches "$old_main" || { echo '{"ok":false,"message":"main_config_changed_concurrently"}'; return 1; }
+	[ "$(config_owner "$old_main")" = file ] || { echo '{"ok":false,"message":"main_config_changed_concurrently"}'; return 1; }
 	old_uci=$temp_dir/honk.uci
 	uci export honk > "$old_uci" && chmod 0600 "$old_uci" || { echo '{"ok":false,"message":"uci_snapshot_failed"}'; return 1; }
 	mock_config=$temp_dir/candidate.dae
@@ -1353,10 +1435,11 @@ EOF
 		echo '{"ok":false,"message":"secrets_write_failed"}'
 		return 1
 	fi
-	uci set honk.main.initialized='1' && uci commit honk || {
+	uci set honk.main.initialized='1' && uci set honk.main.boot_enabled='1' && uci commit honk || {
 		echo '{"ok":false,"message":"uci_commit_failed_main_restore_pending"}'
 		return 1
 	}
+	/etc/init.d/honk enable >/dev/null 2>&1 || :
 	initialize_committed=1
 	password=""
 	username=""
