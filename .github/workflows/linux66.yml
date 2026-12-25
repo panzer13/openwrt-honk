@@ -100,7 +100,7 @@ jobs:
             echo "::error::fork moved during sync; $CORE_BRANCH is no longer $head"
             exit 1
           }
-          for patch in "$CORE_COMPAT_PATCH" ci/patches/honk-core-config-validate.patch; do
+          for patch in "$CORE_COMPAT_PATCH" ci/patches/honk-core-config-validate-linux66.patch; do
             if ! git -C "$patch_tmp/fork" apply "$GITHUB_WORKSPACE/$patch"; then
               echo "::warning::compat patch $patch does not apply to $head; holding pin at $CORE_COMMIT"
               if should_rebuild_same_pin; then
@@ -122,7 +122,7 @@ jobs:
           sed -i "s/^CORE_COMMIT=.*/CORE_COMMIT=$head/" ci/pins-linux66.env
           bash scripts/check.sh
           git config user.name kenzok8
-          git config user.email kenzok8@gmail.com
+          git config user.email 39034242+kenzok8@users.noreply.github.com
           git add ci/pins-linux66.env
           git commit -m "Pin the Linux 6.6 core at $version" \
             -m "改动：ci/pins-linux66.env 的 CORE_COMMIT 跟到 $(printf '%s' "$head" | cut -c1-7)，实验包版本 $version-r1。" \

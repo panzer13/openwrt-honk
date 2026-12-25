@@ -54,6 +54,13 @@ module_loaded() {
 	[ -d "/sys/module/$1" ] || grep -q "^$1 " /proc/modules
 }
 
+module_builtin() {
+	module_path=$(printf '%s' "$1" | tr '_' '-')
+	module_dir=/lib/modules/$(uname -r)
+	# OpenWrt strips directory prefixes from modules.builtin, leaving bare *.ko lines.
+	[ -r "$module_dir/modules.builtin" ] && grep -Eq "(^|/)(${1}|${module_path})\.ko$" "$module_dir/modules.builtin"
+}
+
 # check_config caches this from the parsed core output; never guess when missing.
 nfqueue_enabled() {
 	[ "${runtime_nfqueue_enable:-}" = true ]
@@ -61,9 +68,9 @@ nfqueue_enabled() {
 
 module_available() {
 	module_loaded "$1" && return 0
+	module_builtin "$1" && return 0
 	module_path=$(printf '%s' "$1" | tr '_' '-')
 	module_dir=/lib/modules/$(uname -r)
-	[ -r "$module_dir/modules.builtin" ] && grep -Eq "/${1}\.ko$|/${module_path}\.ko$" "$module_dir/modules.builtin" && return 0
 	find "$module_dir" -type f \( -name "$1.ko" -o -name "$1.ko.gz" -o -name "$1.ko.xz" -o -name "$1.ko.zst" \
 		-o -name "$module_path.ko" -o -name "$module_path.ko.gz" -o -name "$module_path.ko.xz" -o -name "$module_path.ko.zst" \) -print 2>/dev/null | grep -q .
 }
@@ -152,6 +159,13 @@ sync_local_direct() {
 	mv -f "$temp" "$target" || { rm -f "$temp"; return 1; }
 }
 
+# Panels such as HonkLoom run without Doona; the core only needs the files when ui points at them.
+doona_ui_configured() {
+	set -- /etc/honk/config.dae
+	[ "$settings_owner" != system ] || set -- "$@" /etc/honk/system.dae
+	sed 's/#.*//' "$@" 2>/dev/null | grep -Eq "(^|[[:space:]{])ui:[[:space:]]*['\"]?/usr/share/doona"
+}
+
 check_config() {
 	runtime_nfqueue_enable=
 	runtime_native_api_enabled=
@@ -176,7 +190,10 @@ check_config() {
 	runtime_native_api_listen=$(printf '%s\n' "$core_validation_result" | jsonfilter -e '@.runtime.native_api_listen' 2>/dev/null)
 	runtime_clash_api_listen=$(printf '%s\n' "$core_validation_result" | jsonfilter -e '@.runtime.clash_api_listen' 2>/dev/null)
 	config_error=
-	[ -r /usr/share/doona/index.html ] || { fail "缺少 Doona 静态文件（/usr/share/doona/index.html），请重新安装 luci-app-honk"; return 1; }
+	if doona_ui_configured && [ ! -r /usr/share/doona/index.html ]; then
+		fail "缺少 Doona 静态文件（/usr/share/doona/index.html），请重新安装 luci-app-honk"
+		return 1
+	fi
 	[ "$settings_owner" = system ] || return 0
 	[ -f /etc/honk/system.dae ] && [ ! -L /etc/honk/system.dae ] || { fail "/etc/honk/system.dae 不是普通文件（可能被替换成软链）"; return 1; }
 	system_config_readonly || { fail "/etc/honk/system.dae 权限不对，应为 0600"; return 1; }
@@ -547,11 +564,11 @@ prepare_runtime() {
 	preflight || return 1
 	sync_listen_host
 	for module in sch_ingress cls_bpf veth; do
-		module_loaded "$module" || modprobe "$module" || { fail "无法加载内核模块 $module，请确认对应 kmod 包已安装"; return 1; }
+		module_loaded "$module" || module_builtin "$module" || modprobe "$module" || { fail "无法加载内核模块 $module，请确认对应 kmod 包已安装"; return 1; }
 	done
 	if nfqueue_enabled; then
 		for module in nft_queue nfnetlink_queue; do
-			module_loaded "$module" || modprobe "$module" || { fail "无法加载内核模块 $module，请确认对应 kmod 包已安装"; return 1; }
+			module_loaded "$module" || module_builtin "$module" || modprobe "$module" || { fail "无法加载内核模块 $module，请确认对应 kmod 包已安装"; return 1; }
 		done
 	fi
 	mkdir -p /etc/honk/state || { fail "无法创建状态目录（/etc/honk/state），请检查磁盘空间与权限"; return 1; }
